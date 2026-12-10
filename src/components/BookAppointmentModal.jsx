@@ -12,6 +12,7 @@ export default function BookAppointmentModal({ sourceApp, nextService, onClose, 
   const days = daysSinceCompleted(sourceApp);
 
   const book = async () => {
+    if (saving) return; // double-click guard
     setSaving(true);
     setError("");
     try {

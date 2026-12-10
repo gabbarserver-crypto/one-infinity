@@ -1229,12 +1229,19 @@ export default function Applications({ restricted = false, canEdit = true, canAp
   // always cleaned up here too.
   const deleteApplication = async (app) => {
     if (!window.confirm(`Delete application ${app.draft_code} (${app.applicant_name})? This cannot be undone.`)) return;
-    await supabase.from("ledger_entries").delete().eq("source_application_id", app.id);
-    await supabase.from("application_documents").delete().eq("application_id", app.id);
-    const { error } = await supabase.from("applications").delete().eq("id", app.id);
-    if (error) {
-      setToast("Failed to delete: " + error.message);
-      return;
+    const delSteps = [
+      // follow-up drafts (Book Appointment) point back to this application — unlink them first
+      () => supabase.from("applications").update({ source_application_id: null }).eq("source_application_id", app.id),
+      () => supabase.from("ledger_entries").delete().eq("source_application_id", app.id),
+      () => supabase.from("application_documents").delete().eq("application_id", app.id),
+      () => supabase.from("applications").delete().eq("id", app.id),
+    ];
+    for (const step of delSteps) {
+      const { error } = await step();
+      if (error) {
+        setToast("Failed to delete: " + error.message);
+        return;
+      }
     }
     setToast("Application deleted");
     closeDetail();
@@ -1765,7 +1772,18 @@ export default function Applications({ restricted = false, canEdit = true, canAp
     }
   };
 
+  const creatingRef = useRef(false);
   const createApplication = async (form) => {
+    if (creatingRef.current) return; // ignore double-click / double-submit
+    creatingRef.current = true;
+    try {
+      await createApplicationInner(form);
+    } finally {
+      creatingRef.current = false;
+    }
+  };
+
+  const createApplicationInner = async (form) => {
     // Draft No is assigned by the database once the Amount is filled in
     // (until then the application carries a temporary NEW-xxxxxx id).
     const selectedService = serviceList.find((s) => s.id === form.service_id);
@@ -1803,7 +1821,18 @@ export default function Applications({ restricted = false, canEdit = true, canAp
 
   // Learner's Licence -> Driving Licence (or whatever Next Service is
   // configured) — creates the follow-up draft from BookAppointmentModal.
+  const bookingRef = useRef(false);
   const bookAppointment = async (payload) => {
+    if (bookingRef.current) return;
+    bookingRef.current = true;
+    try {
+      await bookAppointmentInner(payload);
+    } finally {
+      bookingRef.current = false;
+    }
+  };
+
+  const bookAppointmentInner = async (payload) => {
     const { data: newApp, error } = await supabase.from("applications").insert({ ...payload, created_by_admin_staff_id: staff?.id || null }).select().single();
     if (error) throw new Error(error.message);
     await copyRequiredDocuments(newApp.id, payload.service_id);
@@ -4092,6 +4121,8 @@ function NewApplicationModal({ dealerList, serviceList, onClose, onCreate }) {
   const set = (k) => (e) => setForm((s) => ({ ...s, [k]: e.target.value }));
   const valid = form.dealer_id && form.service_id && form.applicant_name;
   const [ageError, setAgeError] = useState("");
+  const [creating, setCreating] = useState(false);
+  const creatingLock = useRef(false);
 
 
   const setAnswerKey = (i) => (e) => setAnswers((a) => a.map((row, idx) => idx === i ? { ...row, key: e.target.value } : row));
@@ -4099,7 +4130,8 @@ function NewApplicationModal({ dealerList, serviceList, onClose, onCreate }) {
   const removeAnswer = (i) => setAnswers((a) => a.filter((_, idx) => idx !== i));
   const addAnswer = () => setAnswers((a) => [...a, { key: "", value: "" }]);
 
-  const handleCreate = () => {
+  const handleCreate = async () => {
+    if (creatingLock.current) return; // double-click guard
     const dobIso = ddmmyyyyToISO(form.date_of_birth);
     const err = validateAgeForService(dobIso, selectedService);
     if (err) { setAgeError(err); return; }
@@ -4108,7 +4140,14 @@ function NewApplicationModal({ dealerList, serviceList, onClose, onCreate }) {
     answers.forEach(({ key, value }) => {
       if (key.trim() && value.trim()) service_answers[key.trim()] = value.trim();
     });
-    onCreate({ ...form, date_of_birth: dobIso, stay_since: ddmmyyyyToISO(form.stay_since), service_answers });
+    creatingLock.current = true;
+    setCreating(true);
+    try {
+      await onCreate({ ...form, date_of_birth: dobIso, stay_since: ddmmyyyyToISO(form.stay_since), service_answers });
+    } finally {
+      creatingLock.current = false;
+      setCreating(false);
+    }
   };
 
   return (
@@ -4195,7 +4234,7 @@ function NewApplicationModal({ dealerList, serviceList, onClose, onCreate }) {
         <GhostButton onClick={addAnswer}>+ Add Field</GhostButton>
       </div>
 
-      <PrimaryButton disabled={!valid} onClick={handleCreate}>Create Application</PrimaryButton>
+      <PrimaryButton disabled={!valid || creating} onClick={handleCreate}>{creating ? "Creating…" : "Create Application"}</PrimaryButton>
       {ageError && <p className="text-rose-500 text-xs mt-2">{ageError}</p>}
     </Modal>
   );
